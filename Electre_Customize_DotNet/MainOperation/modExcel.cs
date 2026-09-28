@@ -16,6 +16,7 @@ using static System.Runtime.InteropServices.JavaScript.JSType;
 using Electre_Customize_DotNet.ReportUI;
 using System.Configuration;
 using System.IO;
+using Electre_Customize_DotNet.Helpers.CableList;
 using Electre_Customize_DotNet.Helpers.ExcelHelpers;
 using Electre_Customize_DotNet.Helpers.Global;
 using Electre_Customize_DotNet.Helpers.Megger;
@@ -1734,14 +1735,22 @@ namespace Electre_Customize_DotNet.MainOperation
         public void GenerateHALReportFormat_CableList(object[,] iarr, string reportName, int numberOfSheetsRequired, int loomSheetRowReq, string reportType)
         {
             string templatePath = Environment.GetEnvironmentVariable("ELECTRE_CUSTOMIZE") + @"\system\CABLE_ReportFormat.xls";
+            //SEP28
+            // Phase timings (PerfDiagnostics only; null / zero cost when it is off)
+            var phaseTimer = PerfDiagnostics.StartTimer();
+            long msOpenTemplate = 0, msSaveAs = 0, msCopySheets = 0, msFillSheets = 0, msSave = 0;
+            long Lap(ref long mark) { if (phaseTimer == null) return 0; long now = phaseTimer.ElapsedMilliseconds, d = now - mark; mark = now; return d; }
+            long lapMark = 0;
+            int oneBlockSheets = 0, mergeCallsSkipped = 0;
 
             try
             {
                 ReportWB = ExcelApp.Workbooks.Add();
                 ExcelApp.DisplayAlerts = false;
-
-                // Open the template workbook
-                TempWB = TemplateReadOnly ? ExcelApp.Workbooks.Open(templatePath, ReadOnly: true) : ExcelApp.Workbooks.Open(templatePath);
+                //SEP28
+                // Open the template workbook (kept open across looms when the caller set CacheTemplateWorkbooks)
+                TempWB = OpenTemplateWorkbook(templatePath);
+                msOpenTemplate = Lap(ref lapMark);
 
                 string reportPath = Path.Combine(GlobalVar.ReportFolderGlobal, reportType);
 
@@ -1756,6 +1765,7 @@ namespace Electre_Customize_DotNet.MainOperation
                 string reportFilePath = Path.Combine(reportPath, cableListFormat.FileName);
 
                 ReportWB.SaveAs(reportFilePath, cableListFormat.FileFormat);
+                msSaveAs = Lap(ref lapMark);
 
                 // The lookup below never changes across iterations (TempWB.Sheets is the same
                 // small, fixed template collection every time), so find "CABLE LIST" once instead
@@ -1782,15 +1792,15 @@ namespace Electre_Customize_DotNet.MainOperation
                     TemplateSheetCopier.CopyInto(ReportWB, cableListSheet, numberOfSheetsRequired, "CL-");
                 }
 
-                // Close the template workbook
-                TempWB.Close(!TemplateReadOnly);
-                Marshal.ReleaseComObject(TempWB);
+                // Close the template workbook (unless it is being kept open for the next loom)
+                ReleaseTemplateWorkbook(TempWB);
 
                 // Disable display alerts
                 ExcelApp.DisplayAlerts = false;
 
                 // Call DeleteDefaultSheets function, assumed to be defined elsewhere
                 DeleteDefaultSheets();
+                msCopySheets = Lap(ref lapMark);
 
                 int Q = 1;
 
@@ -1802,16 +1812,27 @@ namespace Electre_Customize_DotNet.MainOperation
 
                     if (R != 1)
                     {
+                        //SEP28
                         //changes in first sheet will reflect in rest of the sheet, value are hard coded, to improve performace
-                        ws1.Range["C48:C52"].Formula = "='CL-1'!C48";   // relative: C49 -> 'CL-1'!C49 ... same as five single-cell writes
-                        
+                        // Relative formulas: C49 -> 'CL-1'!C49 ... same as five single-cell writes. The IF keeps a cell
+                        // blank while sheet 1's cell is empty; a plain ='CL-1'!D48 returns 0, which the dd-mm-yyyy format
+                        // below showed as 01-01-1900 (and C shows "0").
+                        ws1.Range["C48:C52"].Formula = "=IF('CL-1'!C48=\"\",\"\",'CL-1'!C48)";
+
                         ws1.Range["D48"].NumberFormat = "General";
-                        ws1.Range["D48:D52"].Formula = "='CL-1'!D48";
+                        ws1.Range["D48:D52"].Formula = "=IF('CL-1'!D48=\"\",\"\",'CL-1'!D48)";
                         ws1.Range["F51"].Value = ws1.Parent.Worksheets["CL-1"].Range["F51"].Text;
 
                         ws1.Range["C48:C52"].NumberFormat = "@";
                         ws1.Range["D48:D52"].NumberFormat = "dd-mm-yyyy";
                         ws1.Columns["D"].AutoFit();
+                        // D48:D52 are blank now when this runs, so AutoFit no longer sizes the column for a date; keep it at
+                        // least as wide as sheet 1's column D so dates filled in later fit the same way on every sheet.
+                        double firstSheetDWidth = Convert.ToDouble(((Worksheet)ReportWB.Sheets[1]).Columns["D"].ColumnWidth);
+                        if (Convert.ToDouble(ws1.Columns["D"].ColumnWidth) < firstSheetDWidth)
+                        {
+                            ws1.Columns["D"].ColumnWidth = firstSheetDWidth;
+                        }
 
                         
                         ws1.Range["F49"].Formula = "='CL-1'!F49";
@@ -1823,14 +1844,7 @@ namespace Electre_Customize_DotNet.MainOperation
                     LoomInitialRow = 8;
                     LoomInitialCol = 2;
 
-                    // ---- Pass 1: collect this sheet's Q-values (identical break-before-increment bookkeeping as
-                    // before), then write the WHOLE sheet's raw row data in ONE bulk call instead of one call per
-                    // row (was up to loomSheetRowReq separate calls per sheet). The strikethrough/merge/unmerge
-                    // pass below is deferred to run AFTER all of this sheet's raw data is written, including for
-                    // "ME" groups whose iTo row is written later in this same block. This reordering was verified
-                    // directly in Excel (COM) against the original interleaved order for both the "ME" and "UN"
-                    // cases: identical final cell values and identical merge geometry in both orders - only the
-                    // call count differs. (Not just reasoned about - actually run and diffed in real Excel.)
+                    // Collect this sheet's Q-values (identical break-before-increment bookkeeping as before).
                     var sheetQs = new List<int>(loomSheetRowReq);
                     for (int O = 1; O <= loomSheetRowReq; O++)
                     {
@@ -1845,8 +1859,14 @@ namespace Electre_Customize_DotNet.MainOperation
                         }
                     }
 
-                    if (sheetQs.Count > 0)
+                    if (sheetQs.Count > 0 && HalSheetPlan.CanWriteAsOneBlock(iarr, sheetQs))
                     {
+                        oneBlockSheets++;
+
+                        // ---- Fast path: the whole sheet's rows in ONE bulk write, then the merge / last pass in the
+                        // original row order. Only taken when HalSheetPlan has shown it equals the row-by-row order
+                        // (no strikethrough / "UN" rows that un-merge cells, no values that make the original throw).
+                        //
                         // Column 10 (index 9) intentionally ends up as iarr[Q,19], not iarr[Q,10] -
                         // the original code wrote iarr[Q,10] via the P-loop and then immediately
                         // overwrote that same cell with iarr[Q,19]; only the final value is kept here.
@@ -1862,15 +1882,100 @@ namespace Electre_Customize_DotNet.MainOperation
                         }
 
                         ExcelBulk.WriteValues(ws1, LoomInitialRow + 1, LoomInitialCol + 1, sheetBuffer);
-
-                        // ---- Pass 2: strikethrough / merge / unmerge / last, in the same Q order as before.
+                        //SEP28
+                        // Each wire group is tagged "ME" on its first and its last row; a second call identical to one
+                        // already made, with nothing touching its rows in between, rewrites what is there - skipped.
+                        var mergeCallsDone = new Dictionary<string, (int From, int To)>();
                         for (int r = 0; r < sheetQs.Count; r++)
                         {
                             int rowQ = sheetQs[r];
                             int excelRow = LoomInitialRow + 1 + r;
 
+                            if (!string.IsNullOrEmpty((string)iarr[rowQ, 12]))
+                            {
+                                if (iarr[rowQ, 11].ToString() == "ME")
+                                {
+                                    string key = HalSheetPlan.MergeCallKey(iarr, rowQ);
+                                    if (mergeCallsDone.ContainsKey(key))
+                                    {
+                                        mergeCallsSkipped++;
+                                    }
+                                    else
+                                    {
+                                        SubLoomMergeCellsWithaValue(iarr[rowQ, 12], iarr[rowQ, 13], iarr[rowQ, 14], iarr[rowQ, 15], iarr[rowQ, 16], iarr[rowQ, 18], ws1);
+                                        HalSheetPlan.TryGetPlainMergeRange(iarr, rowQ, out int mFrom, out int mTo);   // always true on this path
+                                        foreach (var stale in mergeCallsDone.Where(kv => kv.Value.From <= mTo && mFrom <= kv.Value.To).Select(kv => kv.Key).ToList())
+                                        {
+                                            mergeCallsDone.Remove(stale);
+                                        }
+                                        mergeCallsDone[key] = (mFrom, mTo);
+                                    }
+                                }
+                                else if (iarr[rowQ, 11].ToString() == "LAST")
+                                {
+                                    ws1.Cells[excelRow, LoomInitialCol].Value = iarr[rowQ, 14];
+                                    foreach (var stale in mergeCallsDone.Where(kv => kv.Value.From <= excelRow && excelRow <= kv.Value.To).Select(kv => kv.Key).ToList())
+                                    {
+                                        mergeCallsDone.Remove(stale);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        // ---- Original order: write the row, strikethrough, merge / unmerge / last, next row.
+                        // A strikethrough or "UN" row un-merges cells, and the rows written AFTER it must land in the
+                        // now-unmerged cells exactly as before - only this order reproduces that.
+                        //
+                        // Two savings that keep that order exact:
+                        //  * rows are written in runs: every row up to and including the next row that has an event
+                        //    (strikethrough / merge / unmerge / last - or a value that makes the original throw) goes in
+                        //    ONE bulk write. No merge state changes between those rows, so it is the same as writing
+                        //    them one by one.
+                        //  * a merge call identical to one already made on this sheet is skipped while nothing has
+                        //    un-merged or rewritten any row of its range since (HalSheetPlan.MergeCallKey).
+                        var mergeCallsDone = new Dictionary<string, (int From, int To)>();
+                        void ForgetMergesCovering(int row)
+                        {
+                            foreach (var done in mergeCallsDone.Where(kv => kv.Value.From <= row && row <= kv.Value.To).Select(kv => kv.Key).ToList())
+                            {
+                                mergeCallsDone.Remove(done);
+                            }
+                        }
+
+                        int runStart = 0;   // first row (index into sheetQs) not yet written
+                        for (int r = 0; r < sheetQs.Count; r++)
+                        {
+                            int rowQ = sheetQs[r];
+                            int excelRow = LoomInitialRow + 1 + r;
+
+                            bool lastRowOfSheet = r == sheetQs.Count - 1;
+                            if (!HalSheetPlan.RowHasEvent(iarr, rowQ) && !lastRowOfSheet)
+                            {
+                                continue;   // no event after this row: it joins the next bulk write
+                            }
+
+                            // Write rows runStart..r in one call.
+                            // Column 10 (index 9) intentionally ends up as iarr[Q,19], not iarr[Q,10] -
+                            // the original code wrote iarr[Q,10] via the P-loop and then immediately
+                            // overwrote that same cell with iarr[Q,19]; only the final value is kept here.
+                            object[,] runBuffer = new object[r - runStart + 1, 10];
+                            for (int k = runStart; k <= r; k++)
+                            {
+                                int kq = sheetQs[k];
+                                for (int P = 1; P <= 9; P++)
+                                {
+                                    runBuffer[k - runStart, P - 1] = iarr[kq, P];
+                                }
+                                runBuffer[k - runStart, 9] = iarr[kq, 19];
+                            }
+                            ExcelBulk.WriteValues(ws1, LoomInitialRow + 1 + runStart, LoomInitialCol + 1, runBuffer);
+                            runStart = r + 1;
+
                             if (iarr[rowQ, 19].ToString() == "D")
                             {
+                                ForgetMergesCovering(excelRow);
 
                                 //  Range headerRange = ReportWS.Range["A1", "I1"];
                                 Range strikeThroughRange = ws1.Range["B" + excelRow, "L" + excelRow];
@@ -1887,16 +1992,46 @@ namespace Electre_Customize_DotNet.MainOperation
                             if (!string.IsNullOrEmpty((string)iarr[rowQ, 12]))
                             {
                                 if (iarr[rowQ, 11].ToString() == "ME")
-                                {
-                                    SubLoomMergeCellsWithaValue(iarr[rowQ, 12], iarr[rowQ, 13], iarr[rowQ, 14], iarr[rowQ, 15], iarr[rowQ, 16], iarr[rowQ, 18], ws1);
+                                {//SEP28
+                                    string key = HalSheetPlan.MergeCallKey(iarr, rowQ);
+                                    if (mergeCallsDone.ContainsKey(key))
+                                    {
+                                        mergeCallsSkipped++;   // identical call, nothing touched its range since: no-op
+                                    }
+                                    else
+                                    {
+                                        SubLoomMergeCellsWithaValue(iarr[rowQ, 12], iarr[rowQ, 13], iarr[rowQ, 14], iarr[rowQ, 15], iarr[rowQ, 16], iarr[rowQ, 18], ws1);
+                                        if (HalSheetPlan.TryGetPlainMergeRange(iarr, rowQ, out int mFrom, out int mTo))
+                                        {
+                                            // this call rewrote rows mFrom..mTo: an earlier call with other arguments there is no longer current
+                                            foreach (var stale in mergeCallsDone.Where(kv => kv.Value.From <= mTo && mFrom <= kv.Value.To).Select(kv => kv.Key).ToList())
+                                            {
+                                                mergeCallsDone.Remove(stale);
+                                            }
+                                            mergeCallsDone[key] = (mFrom, mTo);
+                                        }
+                                        else
+                                        {
+                                            mergeCallsDone.Clear();   // unusual merge (shield / Special / unparsable rows): stop skipping on this sheet
+                                        }
+                                    }
                                 }
                                 else if (iarr[rowQ, 11].ToString() == "UN")
                                 {
                                     SubLoomUNmergeCellsWithaValue(iarr[rowQ, 12], iarr[rowQ, 12], iarr[rowQ, 14], iarr[rowQ, 15], iarr[rowQ, 18], ws1);
+                                    if (int.TryParse(Convert.ToString(iarr[rowQ, 12], System.Globalization.CultureInfo.InvariantCulture), out int unRow))
+                                    {
+                                        ForgetMergesCovering(unRow);
+                                    }
+                                    else
+                                    {
+                                        mergeCallsDone.Clear();
+                                    }
                                 }
                                 else if (iarr[rowQ, 11].ToString() == "LAST")
                                 {
                                     ws1.Cells[excelRow, LoomInitialCol].Value = iarr[rowQ, 14];
+                                    ForgetMergesCovering(excelRow);
                                 }
                             }
                         }
@@ -1921,8 +2056,10 @@ namespace Electre_Customize_DotNet.MainOperation
                     ws1.Range["B47"].Value = DateTime.Now.Year;
                     alignCellsXl(8, 46, ws1);
                 }
-               
+                msFillSheets = Lap(ref lapMark);
+
                 ReportWB.Save();
+                msSave = Lap(ref lapMark);
             }
             catch (COMException ex)
             {
@@ -1936,15 +2073,86 @@ namespace Electre_Customize_DotNet.MainOperation
             }
             finally
             {
-                // Clean up resources              
+                // Clean up resources
                 if (ReportWB != null)
                 {
                     ReportWB.Close(true);
                     Marshal.ReleaseComObject(ReportWB);
-                }
+                }//SEP28
+
+                PerfDiagnostics.StopAndLog(phaseTimer, "HalCableList", reportName,
+                    ("sheets", numberOfSheetsRequired), ("oneBlockSheets", oneBlockSheets), ("mergeCallsSkipped", mergeCallsSkipped),
+                    ("templateCached", CacheTemplateWorkbooks), ("openTemplateMs", msOpenTemplate), ("saveAsMs", msSaveAs),
+                    ("copySheetsMs", msCopySheets), ("fillSheetsMs", msFillSheets), ("saveMs", msSave));
             }
         }
-        
+
+        // ---------------- Cable List template cache ----------------
+        // The loom-wise HAL report used to open CABLE_ReportFormat.xls from disk for EVERY loom and close it again with
+        // Close(true) - which also re-saves the system template file every time (verified: its checksum changes after
+        // each loom). With CacheTemplateWorkbooks set (the loom report sets it for the length of its loop) the template
+        // is opened once per Excel instance and only read from (sheets are copied out of it); ReleaseCachedTemplate()
+        // closes it once at the end with the same Close(save) flag as before.
+
+        /// <summary>Set by the caller for the duration of a multi-loom run; off by default (open/close per call, as before).</summary>
+        public bool CacheTemplateWorkbooks;
+        private Workbook _cachedTemplateWB;
+        private string _cachedTemplatePath;
+
+        private Workbook OpenTemplateWorkbook(string templatePath)
+        {
+            if (CacheTemplateWorkbooks && _cachedTemplateWB != null &&
+                string.Equals(_cachedTemplatePath, templatePath, StringComparison.OrdinalIgnoreCase))
+            {
+                return _cachedTemplateWB;
+            }
+
+            ReleaseCachedTemplate();
+            Workbook wb = TemplateReadOnly ? ExcelApp.Workbooks.Open(templatePath, ReadOnly: true) : ExcelApp.Workbooks.Open(templatePath);
+            if (CacheTemplateWorkbooks)
+            {
+                _cachedTemplateWB = wb;
+                _cachedTemplatePath = templatePath;
+            }
+            return wb;
+        }//SEP28
+
+        private void ReleaseTemplateWorkbook(Workbook wb)
+        {
+            if (wb == null || ReferenceEquals(wb, _cachedTemplateWB))
+            {
+                return;   // kept open for the next loom
+            }
+            wb.Close(!TemplateReadOnly);
+            Marshal.ReleaseComObject(wb);
+        }
+        //SEP28
+        /// <summary>Closes the cached template (same Close(save) flag the per-loom code used). Safe to call when nothing is cached.</summary>
+        public void ReleaseCachedTemplate()
+        {
+            if (_cachedTemplateWB == null)
+            {
+                return;
+            }
+            try
+            {
+                _cachedTemplateWB.Close(!TemplateReadOnly);
+            }
+            catch (Exception ex)
+            {
+                Logging.Error("Closing cached template: " + ex.Message);
+            }
+            try
+            {
+                Marshal.ReleaseComObject(_cachedTemplateWB);
+            }
+            catch
+            {
+            }
+            _cachedTemplateWB = null;
+            _cachedTemplatePath = null;
+        }
+
         public void alignCellsXl(int fromCell, int toCell, Worksheet sheet = null)
         {
             Worksheet ws = sheet ?? (Worksheet)ReportWB.ActiveSheet;
@@ -2039,14 +2247,27 @@ namespace Electre_Customize_DotNet.MainOperation
                     Worksheet ws1 = (Worksheet)ReportWB.Sheets[R];
                     ws1.Activate();
                     ws1.Cells[4, 12].Value = $"{R} OF {numberOfSheetsRequired}";
-
-                    if (R != 1)
+                    //SEP28
+                    // Footer row 56 (REPORT NUMBER / ISSUE / AMENDMENT NO. / DATE). The template has placeholder text
+                    // ("xxx" / "xx") in the merged cells C56:E56, F56:H56, I56:K56, L56:M56. It now starts blank on every
+                    // sheet: sheet 1 is cleared for the user to fill in, and every other sheet shows sheet 1's value
+                    // (or blank while sheet 1's cell is empty - a plain ='CWOB-1'!C56 would show 0).
+                    if (R == 1)
+                    {
+                        ws1.Range["C56"].Value = "";
+                        ws1.Range["F56"].Value = "";
+                        ws1.Range["I56"].Value = "";
+                        ws1.Range["L56"].Value = "";
+                    }
+                    else
                     {
                         //changes in first sheet will reflect in rest of the sheet, value are hard coded, to improve performace
-                        ws1.Range["C56:C57"].Formula = "='CWOB-1'!C56";
-                        ws1.Range["F56"].Formula = "='CWOB-1'!F56";
-                        ws1.Range["I56"].Formula = "='CWOB-1'!I56";
-                        ws1.Range["L56"].Formula = "='CWOB-1'!L56";
+                        ws1.Range["C56"].Formula = "=IF('CWOB-1'!C56=\"\",\"\",'CWOB-1'!C56)";
+                        ws1.Range["C57"].Formula = "='CWOB-1'!C57";
+                        ws1.Range["F56"].Formula = "=IF('CWOB-1'!F56=\"\",\"\",'CWOB-1'!F56)";
+                        ws1.Range["I56"].Formula = "=IF('CWOB-1'!I56=\"\",\"\",'CWOB-1'!I56)";
+                        ws1.Range["L56"].Formula = "=IF('CWOB-1'!L56=\"\",\"\",'CWOB-1'!L56)";
+                        ws1.Range["L56"].NumberFormat = "dd-mm-yyyy";   // a date typed on sheet 1 shows as a date here, not a serial number
                         ws1.Range["F4"].Formula = "='CWOB-1'!F4";
                         ws1.Range["I4"].Formula = "='CWOB-1'!I4";
                     }
@@ -2144,6 +2365,7 @@ namespace Electre_Customize_DotNet.MainOperation
         // after generating Excel reports this method releseComObjactes
         public void releaseExcel()
         {
+            ReleaseCachedTemplate();
             ExcelApp.Quit();
             Marshal.ReleaseComObject(ExcelApp);
         }

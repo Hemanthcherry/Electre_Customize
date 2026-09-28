@@ -12,8 +12,9 @@ namespace Electre_Customize_DotNet.Reports
 {
     internal class PowerOnReport
     {
-        private modExcel _modExcel;
-        private static List<string> _selectedPanellist;
+        private modExcel _modExcel;//SEP28
+        // per instance (was static): with ExcelWorkerCount > 1 several panels are generated at the same time
+        private readonly List<string> _selectedPanellist;
 
         public PowerOnReport(modExcel modExcel, List<string> selectedPanellist)
         {
@@ -43,10 +44,11 @@ namespace Electre_Customize_DotNet.Reports
         }
 
         public void PowerOnReportGeneration()
-        {
-            selectedPanelObject = PanelElectreObject(modMain.ElecCollection_All, _selectedPanellist);
+        {//SEP28
+            var panelObjects = PanelElectreObject(modMain.ElecCollection_All, _selectedPanellist);
+            selectedPanelObject = panelObjects;   // kept for compatibility; this report uses its own local copy
 
-            _modExcel.AppendToExcelPowerOn(selectedPanelObject);
+            _modExcel.AppendToExcelPowerOn(panelObjects);
         }
 
         private List<ElectreObject> PanelElectreObject(List<ElectreObject> elecollection, List<string> selectedPanel)
@@ -63,10 +65,11 @@ namespace Electre_Customize_DotNet.Reports
         #region Power on for Panel Drawing
         // added for Panel Drawing schedules
         public void PowerOnReportGeneration_PanelDWG()
-        {
-            selectedSheetObject = PanelElectreObject_PanelDWG(modMain.ElecCollection_All, _selectedPanellist);
+        {//SEP28
+            var sheetObjects = PanelElectreObject_PanelDWG(modMain.ElecCollection_All, _selectedPanellist);
+            selectedSheetObject = sheetObjects;   // kept for compatibility; this report uses its own local copy
 
-            _modExcel.AppendToExcelPowerOn(selectedSheetObject);
+            _modExcel.AppendToExcelPowerOn(sheetObjects);
         }
 
         // added for Panel Drawing schedules

@@ -13,15 +13,20 @@ namespace Electre_Customize_DotNet.Helpers.Global
     {
         private ElectreTraversalIndex _index;
         private List<ElectreObject> _source;
+        //SEP28
+        private readonly object _lock = new object();   // parallel Excel workers may ask for the index at the same time
 
         public ElectreTraversalIndex For(List<ElectreObject> source)
         {
-            if (!ReferenceEquals(_source, source))
+            lock (_lock)
             {
-                _index = new ElectreTraversalIndex(source);
-                _source = source;
+                if (!ReferenceEquals(_source, source))
+                {
+                    _index = new ElectreTraversalIndex(source);
+                    _source = source;
+                }
+                return _index;
             }
-            return _index;
         }
     }
 }

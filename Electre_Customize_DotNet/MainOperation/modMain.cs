@@ -1179,25 +1179,28 @@ namespace Electre_Customize_DotNet.MainOperation
                         var __swPowerOnPanel = PerfDiagnostics.StartTimer();
                         string fullPath = Path.Combine(templpath, PowerOnFolder);
                         //DeleteExistingFiles(fullPath);
-
+                        //SEP28
                         var SelectedPanels = _customReportWindow.SelectedPanelList;
-                        foreach (var panel in SelectedPanels)
+                        // One workbook per panel: with App.config ExcelWorkerCount > 1 several Excel instances generate panels at
+                        // the same time; the default (1) is the old sequential loop on the shared instance.
+                        ExcelParallel.ForEach(SelectedPanels, modExcelInst, (excel, panel) =>
                         {
                             string sanitizedSheetName = SheetNames.Sanitize(panel);
-                            string workbookPath = modExcelInst.CreateNewWorkbook($"PowerOn_Panel_{panel}", $"Panel_{sanitizedSheetName}", PowerOnFolder);
+                            string workbookPath = excel.CreateNewWorkbook($"PowerOn_Panel_{panel}", $"Panel_{sanitizedSheetName}", PowerOnFolder);
 
-                            if (!modExcelInst.CreatePowerOnReportHeader(workbookPath))
+                            if (!excel.CreatePowerOnReportHeader(workbookPath))
                             {
                                 Logging.Error($"Failed to create the PowerOn Report Header for Panel {panel}");
                             }
-                            PowerOnReport powerOn = new PowerOnReport(modExcelInst, new List<string> { panel });
+                            PowerOnReport powerOn = new PowerOnReport(excel, new List<string> { panel });
                             powerOn.PowerOnReportGeneration();
+                            excel.CloseReportWorkbookWithoutSaving();   // already saved; it used to stay open until Excel quit
 
                           /*  _loadingForm.Invoke(() =>
                             {
                                 _loadingForm.LbsLoadinMessag = $"Panel {panel} Report Generated";
                             });*/
-                        }
+                        });
                         _loadingForm.Invoke(() =>
                         {
                             _loadingForm.LbsLoadinMessag = $"Power On Reports Generated";
@@ -1344,21 +1347,22 @@ namespace Electre_Customize_DotNet.MainOperation
                         {
                             Directory.CreateDirectory(fullPath);
                         }
-                       // DeleteExistingFiles(fullPath);
-
+                        // DeleteExistingFiles(fullPath);
+                        //SEP28
                         var SelectedSheets = _customReportWindow.SelectedSheetListPanelDwgPower;
-                        foreach (var sheet in SelectedSheets)
+                        ExcelParallel.ForEach(SelectedSheets, modExcelInst, (excel, sheet) =>
                         {
                             string sanitizedSheetName = SheetNames.Sanitize(sheet);
-                            string workbookPath = modExcelInst.CreateNewWorkbook($"PowerOn_Sheet_{sheet}", $"{sanitizedSheetName}", PanelPowerOnFolder);
+                            string workbookPath = excel.CreateNewWorkbook($"PowerOn_Sheet_{sheet}", $"{sanitizedSheetName}", PanelPowerOnFolder);
 
-                            if (!modExcelInst.CreatePowerOnReportHeader(workbookPath))
+                            if (!excel.CreatePowerOnReportHeader(workbookPath))
                             {
                                 Logging.Error($"Failed to create the PowerOn Report Header for Sheet {sheet}");
                             }
-                            PowerOnReport powerOn = new PowerOnReport(modExcelInst, new List<string> { sheet });
+                            PowerOnReport powerOn = new PowerOnReport(excel, new List<string> { sheet });
                             powerOn.PowerOnReportGeneration_PanelDWG();
-                        }
+                            excel.CloseReportWorkbookWithoutSaving();   // already saved; it used to stay open until Excel quit
+                        });
 
                         _loadingForm.Invoke(() =>
                         {
@@ -1762,7 +1766,9 @@ namespace Electre_Customize_DotNet.MainOperation
                 // the same time; the default (1) is the old sequential loop on the shared instance.
                 //foreach (string loomName in _mainForm.ListLOOM)
                 ExcelParallel.ForEach(selectedLoomList, modExcelInst, (excel, loomName) =>
-                {
+                {//SEP28
+                    // One template open per Excel instance for the whole loop instead of one open (and re-save) per loom.
+                    excel.CacheTemplateWorkbooks = true;
                     try
                     {
                         Logging.Info($"{loomName} Loom report Started");
@@ -2042,6 +2048,12 @@ namespace Electre_Customize_DotNet.MainOperation
             {
                 Logging.Error(ex.Message);
                 MessageBox.Show("ModMain ## 07" + ex.Message);
+            }//SEP28
+            finally
+            {
+                // the parallel workers close theirs in releaseExcel(); this closes the one on the shared instance
+                modExcelInst.ReleaseCachedTemplate();
+                modExcelInst.CacheTemplateWorkbooks = false;
             }
         }
 
