@@ -27,6 +27,10 @@ namespace Electre_Customize_DotNet.Reports
         // semantics it preserves.
         private static ElectreTraversalIndex _index;
 
+        // Set when the continuity row buffer cannot be grown (out of memory). Stops the
+        // per-row error that previously flooded the log once arrFTcwob was full.
+        private static bool _continuityBufferFailed;
+
         public void ContinuityReportGeneration(string ContinuityFolder, string ContinuityCompFolder, List<ElectreObject> filteredElecCollection )
         {
             ContinuityWOBreakDown(filteredElecCollection);
@@ -79,6 +83,7 @@ namespace Electre_Customize_DotNet.Reports
                 {
                     Array.Clear(modMain.arrFTcwob, 0, modMain.arrFTcwob.Length);
                 }
+                _continuityBufferFailed = false;
                 try
                 {
                     //filters the selected loom object from ElecCollection based on the selected loom list
@@ -114,18 +119,27 @@ namespace Electre_Customize_DotNet.Reports
                 // Components where both left and right side exists
                 var matchingBreakConnectors = processMatchingConnectors();
                 int rowNumber = 0;
+                // Sheet copies of the same point share connector, pin, wire and subnet. Tracing each
+                // copy walks the same net again and writes duplicate from-to rows.
+                var tracedSources = new HashSet<string>();
 
                 foreach (var source in selectedLoomObject)
                 {
-                    var visitedConnections = new HashSet<string>();
-
-                    if (matchingBreakConnectors.Contains($"{source.ConnectorName},{source.PinNumber}") ||
-                        UniqueStringList.Contains($"{source.ConnectorName},{source.PinNumber}", modMain.destinationConnectors))
+                    string sourcePin = $"{source.ConnectorName},{source.PinNumber}";
+                    if (matchingBreakConnectors.Contains(sourcePin) ||
+                        UniqueStringList.Contains(sourcePin, modMain.destinationConnectors))
                     {
                         continue;
                     }
 
-                    TraceAndAppendData(source, source.WireNumber, source.ConnectorName, source.PinNumber, source.SubNet, visitedConnections, ref rowNumber);
+                    if (!tracedSources.Add($"{sourcePin},{source.WireNumber},{source.SubNet}"))
+                    {
+                        continue;
+                    }
+
+                    var visitedConnections = new HashSet<string>();
+                    var activePins = new HashSet<string>();
+                    TraceAndAppendData(source, source.WireNumber, source.ConnectorName, source.PinNumber, source.SubNet, visitedConnections, activePins, ref rowNumber);
                 }
 
             }
@@ -268,11 +282,22 @@ namespace Electre_Customize_DotNet.Reports
 
         }
 
-        private void TraceAndAppendData(ElectreObject source, string wireNumber, string connectorName, string pinNumber, string subNet, HashSet<string> visited, ref int rowNumber)
+        private void TraceAndAppendData(ElectreObject source, string wireNumber, string connectorName, string pinNumber, string subNet, HashSet<string> visited, HashSet<string> activePins, ref int rowNumber)
         {
+            // activePins holds the connector+pin pairs on the trace stack. visited records where this
+            // trace has been, but a pass-through pin (EQU / break / splice / terminal) is not the pin
+            // the recursive call is entered with, so visited alone does not stop a loop that comes back
+            // to it. Two looms that complete such a loop make the walk re-enter the same pin until the
+            // stack overflows and the process exits. A pin already on the stack is a back edge: skip it.
+            string frameKey = $"{connectorName},{pinNumber}";
+            if (!activePins.Add(frameKey))
+            {
+                return;
+            }
+
             try
             {
-                visited.Add($"{connectorName},{pinNumber}");
+                visited.Add(frameKey);
 
                 var connectedObjects = _index.GetByWireSubNet(wireNumber, subNet)
                     .Where(w => !visited.Contains($"{w.ConnectorName},{w.PinNumber}"))
@@ -290,75 +315,84 @@ namespace Electre_Customize_DotNet.Reports
 
                 foreach (var connObj in connectedObjects)
                 {
-                    if (visited.Contains($"{connObj.ConnectorName},{connObj.PinNumber}"))
+                    string connKey = $"{connObj.ConnectorName},{connObj.PinNumber}";
+                    if (visited.Contains(connKey))
                         continue;
 
-                    switch (connObj.ComponentType)
+                    // Already expanding this pin further up the stack. Do not walk it again.
+                    if (!activePins.Add(connKey))
+                        continue;
+
+                    try
                     {
-                        case "EQU":
-                            var nextObjEQU = ConnectorPinTracer.TracePinofEQUConnector(_index, connObj);
-                            if (nextObjEQU == null)
-                            {
-                                AppendContinuityDatato2dArray(source, connObj.ConnectorName, connObj.PinNumber, ref rowNumber);
-                                return;
-                            }
-                            if (nextObjEQU != null)
-                                TraceAndAppendData(source, nextObjEQU.WireNumber, nextObjEQU.ConnectorName, nextObjEQU.PinNumber, nextObjEQU.SubNet, visited, ref rowNumber);
-                            break;
-                        case "DIS":
-                            var nextObj = ConnectorPinTracer.TracePinofBreakConnector(_index, connObj);
-                            if (nextObj == null)
-                            {
-                                AppendContinuityDatato2dArray(source, connObj.ConnectorName, connObj.PinNumber, ref rowNumber);
-                                return;
-                            }
-                            if (nextObj != null)
-                                TraceAndAppendData(source, nextObj.WireNumber, nextObj.ConnectorName, nextObj.PinNumber, nextObj.SubNet, visited, ref rowNumber);
-                            break;
+                        switch (connObj.ComponentType)
+                        {
+                            case "EQU":
+                                var nextObjEQU = ConnectorPinTracer.TracePinofEQUConnector(_index, connObj);
+                                if (nextObjEQU == null)
+                                {
+                                    AppendContinuityDatato2dArray(source, connObj.ConnectorName, connObj.PinNumber, ref rowNumber);
+                                    return;
+                                }
+                                TraceAndAppendData(source, nextObjEQU.WireNumber, nextObjEQU.ConnectorName, nextObjEQU.PinNumber, nextObjEQU.SubNet, visited, activePins, ref rowNumber);
+                                break;
+                            case "DIS":
+                                var nextObj = ConnectorPinTracer.TracePinofBreakConnector(_index, connObj);
+                                if (nextObj == null)
+                                {
+                                    AppendContinuityDatato2dArray(source, connObj.ConnectorName, connObj.PinNumber, ref rowNumber);
+                                    return;
+                                }
+                                TraceAndAppendData(source, nextObj.WireNumber, nextObj.ConnectorName, nextObj.PinNumber, nextObj.SubNet, visited, activePins, ref rowNumber);
+                                break;
 
-                        case "TBK":
-                            var jmList = ConnectorPinTracer.TracePinOfJM(_index, connObj);
-                            if (jmList.Count == 0)
-                            {
-                                AppendContinuityDatato2dArray(source, connObj.ConnectorName, connObj.PinNumber, ref rowNumber);
-                                return;
-                            }
-                            foreach (var jm in jmList)
-                            {
-                                TraceAndAppendData(source, jm.WireNumber, jm.ConnectorName, jm.PinNumber, jm.SubNet, visited, ref rowNumber);
-                            }
-                            break;
+                            case "TBK":
+                                var jmList = ConnectorPinTracer.TracePinOfJM(_index, connObj);
+                                if (jmList.Count == 0)
+                                {
+                                    AppendContinuityDatato2dArray(source, connObj.ConnectorName, connObj.PinNumber, ref rowNumber);
+                                    return;
+                                }
+                                foreach (var jm in jmList)
+                                {
+                                    TraceAndAppendData(source, jm.WireNumber, jm.ConnectorName, jm.PinNumber, jm.SubNet, visited, activePins, ref rowNumber);
+                                }
+                                break;
 
-                        case "SPL":
-                            var splList = ConnectorPinTracer.TracePinOfSPL(_index, connObj);
-                            if (splList.Count == 0)
-                            {
-                                AppendContinuityDatato2dArray(source, connObj.ConnectorName, connObj.PinNumber, ref rowNumber);
-                                return;
-                            }
-                            foreach (var spl in splList)
-                            {
-                                TraceAndAppendData(source, spl.WireNumber, spl.ConnectorName, spl.PinNumber, spl.SubNet, visited, ref rowNumber);
-                            }
-                            break;
+                            case "SPL":
+                                var splList = ConnectorPinTracer.TracePinOfSPL(_index, connObj);
+                                if (splList.Count == 0)
+                                {
+                                    AppendContinuityDatato2dArray(source, connObj.ConnectorName, connObj.PinNumber, ref rowNumber);
+                                    return;
+                                }
+                                foreach (var spl in splList)
+                                {
+                                    TraceAndAppendData(source, spl.WireNumber, spl.ConnectorName, spl.PinNumber, spl.SubNet, visited, activePins, ref rowNumber);
+                                }
+                                break;
 
-                        case "TER":
-                            var terList = ConnectorPinTracer.TracePinOfTER(_index, connObj);
-                            if (terList.Count == 0)
-                            {
-                                AppendContinuityDatato2dArray(source, connObj.ConnectorName, connObj.PinNumber, ref rowNumber);
-                                return;
-                            }
-                            foreach (var ter in terList)
-                            {
-                                TraceAndAppendData(source, ter.WireNumber, ter.ConnectorName, ter.PinNumber, ter.SubNet, visited, ref rowNumber);
-                            }
-                            break;
+                            case "TER":
+                                var terList = ConnectorPinTracer.TracePinOfTER(_index, connObj);
+                                if (terList.Count == 0)
+                                {
+                                    AppendContinuityDatato2dArray(source, connObj.ConnectorName, connObj.PinNumber, ref rowNumber);
+                                    return;
+                                }
+                                foreach (var ter in terList)
+                                {
+                                    TraceAndAppendData(source, ter.WireNumber, ter.ConnectorName, ter.PinNumber, ter.SubNet, visited, activePins, ref rowNumber);
+                                }
+                                break;
 
-                        default:
-                            AppendContinuityDatato2dArray(source, connObj.ConnectorName, connObj.PinNumber, ref rowNumber);
-                            //TraceAndLogPath(source, connObj.WireNumber, connObj.ConnectorName, connObj.PinNumber, connObj.SubNet, visited, negPins, ref parameterPINs);
-                            break;
+                            default:
+                                AppendContinuityDatato2dArray(source, connObj.ConnectorName, connObj.PinNumber, ref rowNumber);
+                                break;
+                        }
+                    }
+                    finally
+                    {
+                        activePins.Remove(connKey);
                     }
                 }
             }
@@ -366,13 +400,55 @@ namespace Electre_Customize_DotNet.Reports
             {
                 Logging.Error($"TraceAndAppendData Error: Source={source?.ConnectorName},{source?.PinNumber} and Dest={connectorName},{pinNumber} - {ex.Message}");
             }
+            finally
+            {
+                activePins.Remove(frameKey);
+            }
+        }
+
+        // arrFTcwob is allocated to ElecCollection.Count + 1, one slot per object. A continuity
+        // row is a from-to pair: one object that fans out through a splice, terminal or mated
+        // connector writes several rows, so a full loom selection can need more rows than there
+        // are objects. Grow the buffer instead of dropping those rows.
+        private static bool EnsureContinuityRow(int rowNumber)
+        {
+            var buffer = modMain.arrFTcwob;
+            if (buffer != null && rowNumber < buffer.GetLength(0))
+            {
+                return true;
+            }
+            if (_continuityBufferFailed)
+            {
+                return false;
+            }
+
+            try
+            {
+                int oldRows = buffer?.GetLength(0) ?? 0;
+                int columns = buffer?.GetLength(1) ?? 7;
+                int newRows = oldRows == 0 ? Math.Max(rowNumber + 1, 16) : Math.Max(oldRows * 2, rowNumber + 1);
+                var grown = new string[newRows, columns];
+                if (buffer != null && buffer.Length > 0)
+                {
+                    Array.Copy(buffer, grown, buffer.Length);
+                }
+                modMain.arrFTcwob = grown;
+                Logging.Info($"Continuity row buffer expanded from {oldRows} to {newRows} to hold every from-to connection.");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _continuityBufferFailed = true;
+                Logging.Error($"AppendContinuityDatato2dArray: could not expand arrFTcwob at row {rowNumber}. {ex.Message}");
+                return false;
+            }
         }
 
         void AppendContinuityDatato2dArray(ElectreObject source, string destConnector, string destPin, ref int rowNumber)
         {
             try
             {
-                if (rowNumber < modMain.arrFTcwob.GetLength(0))
+                if (EnsureContinuityRow(rowNumber))
                 {
                     modMain.arrFTcwob[rowNumber, 0] = !string.IsNullOrEmpty(source.ConnectorName) ? source.ConnectorName : "NULL";
                     modMain.arrFTcwob[rowNumber, 1] = !string.IsNullOrEmpty(source.PinNumber) ? source.PinNumber : "NULL";
@@ -427,7 +503,7 @@ namespace Electre_Customize_DotNet.Reports
                 }
                 else
                 {
-                    Logging.Error($"AppendContinuityDatato2dArray: rowNumber {rowNumber} exceeds arrFTcwob row limit.");                    
+                    return;
                 }
 
                 if (!string.IsNullOrEmpty(source.ConnectorName))
@@ -507,11 +583,9 @@ namespace Electre_Customize_DotNet.Reports
         //    return validTypes.Contains(componentType);
         //}
 
-        // modMain.arrFTcwob is allocated at project scale (ElecCollection.Count + 1 rows) but a
-        // single report only populates a prefix of it via AppendContinuityDatato2dArray, which
-        // always writes column 0 first for every row it touches - so the first row with a null
-        // column 0 marks the end of populated data. Used by removeRedundants/removeRedundantsMegger
-        // below to avoid scanning the (often much larger) unused tail of the array.
+        // AppendContinuityDatato2dArray writes column 0 on every row it stores, and EnsureContinuityRow
+        // leaves any extra capacity null. The first row with a null column 0 is the end of populated
+        // data. Used by removeRedundants/removeRedundantsMegger below to avoid scanning the unused tail.
         private static int FindPopulatedRowCount(string[,] arr)
         {
             int len = arr.GetLength(0);
