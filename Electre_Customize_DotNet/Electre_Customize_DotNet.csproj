@@ -27,6 +27,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Remove="Helpers\Megger\MeggerHighPairs - Copy.cs;Helpers\Megger\MeggerByteSink - Copy.cs;Helpers\Megger\MeggerFileWriter - Copy.cs" />
     <Compile Update="Properties\Resources.Designer.cs">
       <DesignTime>True</DesignTime>
       <AutoGen>True</AutoGen>

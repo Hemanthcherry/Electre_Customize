@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>annotations</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../Electre_Customize_DotNet/Helpers/Megger/Megger*.cs"
+             Exclude="../../Electre_Customize_DotNet/Helpers/Megger/*Copy.cs;../../Electre_Customize_DotNet/Helpers/Megger/MeggerListConverters.cs" />
+    <Compile Include="../../Electre_Customize_DotNet/Objects/ElectreObject.cs" />
+  </ItemGroup>
+</Project>
